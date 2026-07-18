@@ -91,6 +91,8 @@ prior_info.last_src_template = [];
 prior_info.last_src_std = NaN;
 prior_info.invalid_streak = 0;
 prior_info.track_streak = 0;
+% Reserved for temporal_source_tracker_v4; inactive in Step 1.6.
+prior_info.tracker_state = struct();
 
 %% ============================================================
 % Main loop: periodic offline update
@@ -505,6 +507,16 @@ cfg = set_default_local(cfg, 'm_overlap_tol_sec', 0.06);
 cfg = set_default_local(cfg, 'm_overlap_track', 0.20);
 cfg = set_default_local(cfg, 'm_overlap_bad', 0.35);
 cfg = set_default_local(cfg, 'energy_ratio_bad', 2.5);
+
+% V4 Step 1.6 amplitude observation settings.
+cfg = set_default_local(cfg, 'amp_cv_good', 0.25);
+cfg = set_default_local(cfg, 'amp_cv_bad', 0.70);
+cfg = set_default_local(cfg, 'amp_neutral_score', 0.50);
+cfg = set_default_local(cfg, 'w_amp', 0.02);
+
+% Temporal tracker remains disabled until the next development step.
+cfg = set_default_local(cfg, 'enable_v4_temporal_tracker', false);
+
 cfg = set_default_local(cfg, 'bank_score_gain', 1.0);
 end
 
@@ -574,6 +586,18 @@ trace_item.best_bpm = get_field_or_default_local(window_info, 'best_bpm', NaN);
 trace_item.best_score = get_field_or_default_local(window_info, 'best_score', NaN);
 trace_item.validity = get_field_or_default_local(window_info, 'validity', struct());
 trace_item.bank_info = get_field_or_default_local(window_info, 'bank_info', struct());
+trace_item.candidate_observations = ...
+    get_field_or_default_local( ...
+        window_info, ...
+        'candidate_observations', ...
+        struct([]));
+
+trace_item.candidate_diag = ...
+    get_field_or_default_local( ...
+        window_info, ...
+        'candidate_diag', ...
+        struct());
+
 end
 
 function out = append_struct_local(out, item)

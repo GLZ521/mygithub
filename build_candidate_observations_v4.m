@@ -1,7 +1,7 @@
 function [candidates, diag_info] = build_candidate_observations_v4( ...
     Se_bank, source_bank, bank_info, fs, tracker_state, cfg)
 % ============================================================
-% V4 candidate-observation builder (diagnostic-first version)
+% V4 candidate-observation builder (Step 1.6 amplitude-fusion version)
 %
 % Purpose
 %   Convert all source-bank candidates from one online window into a
@@ -24,7 +24,8 @@ function [candidates, diag_info] = build_candidate_observations_v4( ...
 % Outputs
 %   candidates : K x 1 struct array. Each item contains current-window
 %                observations, offline priors, morphology templates and
-%                transition hints. No source is selected here.
+%                transition hints, beat-amplitude stability, and SC diagnostics.
+%                No source is selected here.
 %   diag_info  : compact vector diagnostics for saving and plotting
 % ============================================================
 
@@ -81,6 +82,14 @@ for k = 1:K
 
     current_template = build_qrs_template_local( ...
         x, qrs, fs, cfg.template_half_width_sec);
+
+    % Step 1.6: within-window beat-amplitude stability.
+    % amp_cv is converted to a weak soft score s_amp. It contributes only
+    % cfg.w_amp=0.02 to the current-window observation score and is never
+    % used as a hard gate or severe-bad rule.
+    [peak_amplitudes, amp_stats] = ...
+        compute_qrs_amplitude_stability_local(x, qrs, fs, cfg);
+
     offline_template = get_field_or_default_local( ...
         source_bank(k), 'template', []);
 
@@ -93,9 +102,19 @@ for k = 1:K
     offline_rr_cv = get_num_field_local(source_bank(k), 'rr_cv_ref', NaN);
     offline_score = get_num_field_local(source_bank(k), 'score', NaN);
 
-    feature_score = score_observation_local( ...
+    base_score = score_observation_local( ...
         bpm, rr_cv, qrs_num, m_overlap, corr_offline, ...
         offline_bpm, offline_score, win_sec, cfg);
+
+    s_amp = amplitude_score_local(amp_stats.cv, cfg);
+
+    if isfinite(base_score)
+        feature_score = ...
+            (1 - cfg.w_amp) * base_score + ...
+            cfg.w_amp * s_amp;
+    else
+        feature_score = -inf;
+    end
 
     is_valid = ~severe_bad && isfinite(feature_score);
     score_for_tracking = feature_score;
@@ -116,6 +135,31 @@ for k = 1:K
     item.bpm = bpm;
     item.rr_cv = rr_cv;
     item.m_overlap = m_overlap;
+
+    % Step 1.6 amplitude-stability feature and diagnostics.
+    item.peak_amplitudes = peak_amplitudes(:);
+    item.amp_num = amp_stats.n;
+    item.amp_mean = amp_stats.mean;
+    item.amp_std = amp_stats.std;
+    item.amp_median = amp_stats.median;
+    item.amp_mad_sigma = amp_stats.mad_sigma;
+    item.amp_cv = amp_stats.cv;
+    item.amp_cv_robust = amp_stats.cv_robust;
+    item.amp_iqr_norm = amp_stats.iqr_norm;
+    item.amp_outlier_ratio = amp_stats.outlier_ratio;
+
+    item.s_amp = s_amp;
+
+    % Paper-style SC is retained as a diagnostic only.
+    % It is not used for gating, severe-bad rejection, or source selection.
+    if isfinite(rr_cv) && isfinite(amp_stats.cv)
+        item.sc_value = ...
+            cfg.sc_rr_weight * rr_cv + ...
+            cfg.sc_amp_weight * amp_stats.cv;
+    else
+        item.sc_value = NaN;
+    end
+
     item.severe_bad = severe_bad;
     item.is_valid = is_valid;
 
@@ -145,6 +189,7 @@ for k = 1:K
     % Observation score contains no prior-window bonus or switch penalty.
     % Temporal information must be introduced only in the later transition
     % model, avoiding double-counting of history.
+    item.observation_score_base = base_score;
     item.observation_score_raw = feature_score;
     item.observation_score = score_for_tracking;
 
@@ -230,15 +275,52 @@ else
     s_offline_prior = cfg.neutral_score;
 end
 
-score = ...
+weight_sum = ...
+    cfg.w_bpm + ...
+    cfg.w_rr + ...
+    cfg.w_count + ...
+    cfg.w_maternal_clean + ...
+    cfg.w_template + ...
+    cfg.w_offline_bpm + ...
+    cfg.w_offline_prior;
+
+if ~isfinite(weight_sum) || weight_sum <= 0
+    score = -inf;
+    return;
+end
+
+score = ( ...
     cfg.w_bpm            * s_bpm + ...
     cfg.w_rr             * s_rr + ...
     cfg.w_count          * s_count + ...
     cfg.w_maternal_clean * s_maternal_clean + ...
     cfg.w_template       * s_template + ...
     cfg.w_offline_bpm    * s_offline_bpm + ...
-    cfg.w_offline_prior  * s_offline_prior;
+    cfg.w_offline_prior  * s_offline_prior) / weight_sum;
 
+end
+
+function s_amp = amplitude_score_local(amp_cv, cfg)
+% Weak amplitude-stability score used by Step 1.6.
+%
+% amp_cv <= amp_cv_good : 1
+% amp_cv >= amp_cv_bad  : 0
+% between thresholds    : linear interpolation
+% unavailable amp_cv    : neutral score
+
+if ~isfinite(amp_cv)
+    s_amp = cfg.amp_neutral_score;
+elseif amp_cv <= cfg.amp_cv_good
+    s_amp = 1;
+elseif amp_cv >= cfg.amp_cv_bad
+    s_amp = 0;
+else
+    s_amp = ...
+        (cfg.amp_cv_bad - amp_cv) / ...
+        (cfg.amp_cv_bad - cfg.amp_cv_good);
+end
+
+s_amp = clamp01_local(s_amp);
 end
 
 %% ========================================================================
@@ -253,10 +335,23 @@ end
 
 d.observation_scores = reshape([candidates.observation_score], [], 1);
 d.observation_scores_raw = reshape([candidates.observation_score_raw], [], 1);
+d.observation_scores_base = reshape( ...
+    [candidates.observation_score_base], [], 1);
 d.bpm = reshape([candidates.bpm], [], 1);
 d.rr_cv = reshape([candidates.rr_cv], [], 1);
 d.m_overlap = reshape([candidates.m_overlap], [], 1);
 d.qrs_num = reshape([candidates.qrs_num], [], 1);
+
+% Step 1.6 amplitude feature and retained diagnostics.
+d.amp_num = reshape([candidates.amp_num], [], 1);
+d.amp_mean = reshape([candidates.amp_mean], [], 1);
+d.amp_std = reshape([candidates.amp_std], [], 1);
+d.amp_cv = reshape([candidates.amp_cv], [], 1);
+d.amp_cv_robust = reshape([candidates.amp_cv_robust], [], 1);
+d.amp_iqr_norm = reshape([candidates.amp_iqr_norm], [], 1);
+d.amp_outlier_ratio = reshape([candidates.amp_outlier_ratio], [], 1);
+d.s_amp = reshape([candidates.s_amp], [], 1);
+d.sc_value = reshape([candidates.sc_value], [], 1);
 d.template_corr_offline_abs = reshape( ...
     [candidates.template_corr_offline_abs], [], 1);
 d.template_corr_prior_abs = reshape( ...
@@ -287,6 +382,151 @@ else
     d.second_observation_idx = NaN;
     d.second_observation_score = -inf;
     d.observation_margin = inf;
+end
+end
+
+%% ========================================================================
+% Step 1.6: QRS beat-amplitude stability
+%% ========================================================================
+function [amplitudes, st] = compute_qrs_amplitude_stability_local( ...
+    x, qrs, fs, cfg)
+% Estimate one positive amplitude value per detected beat.
+%
+% For each QRS:
+%   1) estimate a local baseline from the outer part of a wider window;
+%   2) search the central QRS neighborhood;
+%   3) use the largest absolute baseline-corrected excursion.
+%
+% This makes the diagnostic insensitive to ICA polarity and slow baseline
+% offsets. No amplitude statistic is used for selection at Step 1.5.
+
+x = double(x(:));
+qrs = round(double(qrs(:)));
+amplitudes = zeros(0,1);
+st = init_amp_stats_local();
+
+peak_half = max(1, round(cfg.amp_peak_half_width_sec * fs));
+base_half = max(peak_half + 1, ...
+    round(cfg.amp_baseline_half_width_sec * fs));
+exclude_half = max(peak_half, ...
+    round(cfg.amp_baseline_exclude_half_width_sec * fs));
+
+for i = 1:numel(qrs)
+    c = qrs(i);
+
+    if c - base_half < 1 || c + base_half > numel(x)
+        continue;
+    end
+
+    wide = x(c-base_half:c+base_half);
+    offsets = (-base_half:base_half).';
+    baseline_mask = abs(offsets) > exclude_half;
+    baseline_values = wide(baseline_mask);
+    baseline_values = baseline_values(isfinite(baseline_values));
+
+    if numel(baseline_values) < cfg.amp_min_baseline_samples
+        continue;
+    end
+
+    baseline = median(baseline_values);
+
+    central = x(c-peak_half:c+peak_half) - baseline;
+    central = central(isfinite(central));
+
+    if isempty(central)
+        continue;
+    end
+
+    a = max(abs(central));
+
+    if isfinite(a) && a > cfg.amp_min_positive
+        amplitudes(end+1,1) = a; %#ok<AGROW>
+    end
+end
+
+st.n = numel(amplitudes);
+if st.n < cfg.amp_min_beat_num
+    return;
+end
+
+mu = mean(amplitudes);
+sd = std(amplitudes, 0);
+med = median(amplitudes);
+mad_raw = median(abs(amplitudes - med));
+mad_sigma = 1.4826 * mad_raw;
+
+st.mean = mu;
+st.std = sd;
+st.median = med;
+st.mad_sigma = mad_sigma;
+
+if isfinite(mu) && mu > cfg.amp_min_positive
+    st.cv = sd / mu;
+end
+
+if isfinite(med) && med > cfg.amp_min_positive
+    q25 = local_percentile_local(amplitudes, 25);
+    q75 = local_percentile_local(amplitudes, 75);
+    st.iqr_norm = (q75 - q25) / med;
+end
+
+% Winsorized robust CV. This is saved separately and does not replace the
+% literal std/mean covamp definition.
+if isfinite(mad_sigma) && mad_sigma > cfg.amp_min_positive
+    lo = max(cfg.amp_min_positive, med - cfg.amp_winsor_k * mad_sigma);
+    hi = med + cfg.amp_winsor_k * mad_sigma;
+    amp_w = min(max(amplitudes, lo), hi);
+    mu_w = mean(amp_w);
+    if isfinite(mu_w) && mu_w > cfg.amp_min_positive
+        st.cv_robust = std(amp_w, 0) / mu_w;
+    end
+
+    st.outlier_ratio = mean( ...
+        abs(amplitudes - med) > cfg.amp_outlier_k * mad_sigma);
+else
+    % Identical or nearly identical amplitudes.
+    if isfinite(mu) && mu > cfg.amp_min_positive
+        st.cv_robust = st.cv;
+        st.outlier_ratio = 0;
+    end
+end
+
+end
+
+function st = init_amp_stats_local()
+st = struct( ...
+    'n', 0, ...
+    'mean', NaN, ...
+    'std', NaN, ...
+    'median', NaN, ...
+    'mad_sigma', NaN, ...
+    'cv', NaN, ...
+    'cv_robust', NaN, ...
+    'iqr_norm', NaN, ...
+    'outlier_ratio', NaN);
+end
+
+function q = local_percentile_local(x, p)
+% Toolbox-independent linear percentile for a finite numeric vector.
+x = sort(double(x(:)));
+x = x(isfinite(x));
+if isempty(x)
+    q = NaN;
+    return;
+end
+if numel(x) == 1
+    q = x(1);
+    return;
+end
+
+pos = 1 + (numel(x)-1) * p / 100;
+lo = floor(pos);
+hi = ceil(pos);
+if lo == hi
+    q = x(lo);
+else
+    w = pos - lo;
+    q = (1-w) * x(lo) + w * x(hi);
 end
 end
 
@@ -377,6 +617,18 @@ item = struct( ...
     'bpm', NaN, ...
     'rr_cv', NaN, ...
     'm_overlap', NaN, ...
+    'peak_amplitudes', zeros(0,1), ...
+    'amp_num', 0, ...
+    'amp_mean', NaN, ...
+    'amp_std', NaN, ...
+    'amp_median', NaN, ...
+    'amp_mad_sigma', NaN, ...
+    'amp_cv', NaN, ...
+    'amp_cv_robust', NaN, ...
+    'amp_iqr_norm', NaN, ...
+    'amp_outlier_ratio', NaN, ...
+    's_amp', NaN, ...
+    'sc_value', NaN, ...
     'severe_bad', false, ...
     'is_valid', false, ...
     'v3_score_raw', NaN, ...
@@ -390,6 +642,7 @@ item = struct( ...
     'template_corr_prior_abs', NaN, ...
     'bpm_jump_from_prior', NaN, ...
     'same_idx_as_prior', false, ...
+    'observation_score_base', -inf, ...
     'observation_score_raw', -inf, ...
     'observation_score', -inf);
 end
@@ -400,10 +653,20 @@ d.K = K;
 d.message = '';
 d.observation_scores = nan(K,1);
 d.observation_scores_raw = nan(K,1);
+d.observation_scores_base = nan(K,1);
 d.bpm = nan(K,1);
 d.rr_cv = nan(K,1);
 d.m_overlap = nan(K,1);
 d.qrs_num = zeros(K,1);
+d.amp_num = zeros(K,1);
+d.amp_mean = nan(K,1);
+d.amp_std = nan(K,1);
+d.amp_cv = nan(K,1);
+d.amp_cv_robust = nan(K,1);
+d.amp_iqr_norm = nan(K,1);
+d.amp_outlier_ratio = nan(K,1);
+d.s_amp = nan(K,1);
+d.sc_value = nan(K,1);
 d.template_corr_offline_abs = nan(K,1);
 d.template_corr_prior_abs = nan(K,1);
 d.valid_mask = false(K,1);
@@ -427,6 +690,25 @@ cfg = set_default_local(cfg, 'm_overlap_zero_score', 0.50);
 cfg = set_default_local(cfg, 'offline_bpm_zero_score', 45);
 cfg = set_default_local(cfg, 'neutral_score', 0.50);
 
+% Step 1.6 amplitude-stability feature.
+cfg = set_default_local(cfg, 'amp_peak_half_width_sec', 0.020);
+cfg = set_default_local(cfg, 'amp_baseline_half_width_sec', 0.080);
+cfg = set_default_local(cfg, ...
+    'amp_baseline_exclude_half_width_sec', 0.030);
+cfg = set_default_local(cfg, 'amp_min_baseline_samples', 20);
+cfg = set_default_local(cfg, 'amp_min_beat_num', 5);
+cfg = set_default_local(cfg, 'amp_min_positive', 1e-12);
+cfg = set_default_local(cfg, 'amp_winsor_k', 3.0);
+cfg = set_default_local(cfg, 'amp_outlier_k', 3.0);
+cfg = set_default_local(cfg, 'amp_cv_good', 0.25);
+cfg = set_default_local(cfg, 'amp_cv_bad', 0.70);
+cfg = set_default_local(cfg, 'amp_neutral_score', 0.50);
+cfg = set_default_local(cfg, 'w_amp', 0.02);
+
+% SC = 100*covrri + covamp is retained as a diagnostic only.
+cfg = set_default_local(cfg, 'sc_rr_weight', 100);
+cfg = set_default_local(cfg, 'sc_amp_weight', 1);
+
 % Provisional observation weights. They sum to 1. Temporal continuity is
 % deliberately absent and will be added later by temporal_source_tracker_v4.
 cfg = set_default_local(cfg, 'w_bpm', 0.24);
@@ -436,6 +718,17 @@ cfg = set_default_local(cfg, 'w_maternal_clean', 0.16);
 cfg = set_default_local(cfg, 'w_template', 0.12);
 cfg = set_default_local(cfg, 'w_offline_bpm', 0.06);
 cfg = set_default_local(cfg, 'w_offline_prior', 0.05);
+
+if ~isscalar(cfg.w_amp) || ~isfinite(cfg.w_amp) || ...
+        cfg.w_amp < 0 || cfg.w_amp > 1
+    error('cfg.w_amp must be a finite scalar in [0,1].');
+end
+
+if ~isscalar(cfg.amp_cv_good) || ~isscalar(cfg.amp_cv_bad) || ...
+        ~isfinite(cfg.amp_cv_good) || ~isfinite(cfg.amp_cv_bad) || ...
+        cfg.amp_cv_good < 0 || cfg.amp_cv_bad <= cfg.amp_cv_good
+    error('Require 0 <= cfg.amp_cv_good < cfg.amp_cv_bad.');
+end
 end
 
 function s = set_default_local(s, name, value)

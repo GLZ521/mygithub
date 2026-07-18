@@ -147,9 +147,9 @@ try
     end
 
     % ============================================================
-% V4 Step 1: build candidate observations
+% V4 Step 1.6: build amplitude-fused candidate observations
 %
-% 当前阶段只生成所有候选源的观测结构，不改变V3选源结果。
+% 当前阶段生成包含弱幅度稳定性项的候选观测，不改变V3选源结果。
 % 最终 qrsF_win 仍然由原 detect_from_source_bank_online_track
 % 返回，保证第一阶段可进行严格回归测试。
 % ============================================================
@@ -540,6 +540,14 @@ cfg = set_default_local(cfg, 'm_overlap_tol_sec', 0.06);
 cfg = set_default_local(cfg, 'm_overlap_track', 0.20);
 cfg = set_default_local(cfg, 'm_overlap_bad', 0.35);
 cfg = set_default_local(cfg, 'energy_ratio_bad', 2.5);
+
+% V4 Step 1.6 amplitude observation settings.
+% The candidate builder owns the calculation; this layer only forwards cfg.
+cfg = set_default_local(cfg, 'amp_cv_good', 0.25);
+cfg = set_default_local(cfg, 'amp_cv_bad', 0.70);
+cfg = set_default_local(cfg, 'amp_neutral_score', 0.50);
+cfg = set_default_local(cfg, 'w_amp', 0.02);
+
 cfg = set_default_local(cfg, 'bank_score_gain', 1.0);
 end
 
